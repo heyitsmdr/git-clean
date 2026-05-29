@@ -197,13 +197,7 @@ func main() {
 	}
 	if cur != mainline {
 		step("→", fmt.Sprintf("Switching to %s…", mainline))
-		wt, err := repo.Worktree()
-		if err != nil {
-			fatal("could not get worktree: %v", err)
-		}
-		if err := wt.Checkout(&git.CheckoutOptions{
-			Branch: plumbing.NewBranchReferenceName(mainline),
-		}); err != nil {
+		if err := gitRun("checkout", mainline); err != nil {
 			fatal("checkout %s failed: %v", mainline, err)
 		}
 		ok(fmt.Sprintf("Switched to %s.", mainline))
