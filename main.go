@@ -1,27 +1,23 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
-
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-	"github.com/go-git/go-git/v5/plumbing/object"
-	"github.com/go-git/go-git/v5/plumbing/storer"
 )
 
 // ANSI color codes
 const (
-	colorReset  = "\033[0m"
-	colorRed    = "\033[31m"
-	colorGreen  = "\033[32m"
-	colorBlue   = "\033[34m"
-	colorCyan   = "\033[36m"
-	colorWhite  = "\033[97m"
-	colorBold   = "\033[1m"
+	colorReset = "\033[0m"
+	colorRed   = "\033[31m"
+	colorGreen = "\033[32m"
+	colorBlue  = "\033[34m"
+	colorCyan  = "\033[36m"
+	colorWhite = "\033[97m"
+	colorBold  = "\033[1m"
 )
 
 func blue(s string) string  { return colorBlue + colorBold + s + colorReset }
@@ -38,132 +34,114 @@ func fatal(format string, args ...any) {
 	os.Exit(1)
 }
 
-// openRepo opens the git repository at or above cwd.
-func openRepo() (*git.Repository, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	return git.PlainOpenWithOptions(cwd, &git.PlainOpenOptions{DetectDotGit: true})
+// branch describes a local branch and its upstream tracking state.
+type branch struct {
+	name     string
+	sha      string // abbreviated tip commit
+	upstream string // full upstream ref, or "" if none is configured
+	gone     bool   // upstream is configured but no longer exists
 }
 
-// mainlineBranch detects the mainline branch.
-func mainlineBranch(repo *git.Repository) (string, error) {
-	// Try origin/HEAD first (symbolic ref → refs/remotes/origin/<branch>)
-	ref, err := repo.Reference("refs/remotes/origin/HEAD", false)
-	if err == nil && ref.Type() == plumbing.SymbolicReference {
-		target := ref.Target().Short() // e.g. "origin/main"
-		if branch, ok := strings.CutPrefix(target, "origin/"); ok {
-			return branch, nil
-		}
-	}
-
-	// Fall back to checking whether common branch names exist as refs.
-	for _, candidate := range []string{"main", "master", "develop", "trunk"} {
-		_, err := repo.Reference(plumbing.NewBranchReferenceName(candidate), false)
-		if err == nil {
-			return candidate, nil
-		}
-	}
-
-	return "", fmt.Errorf("could not detect mainline branch")
+// stale reports whether the branch was pushed to origin and has since been
+// deleted there. The upstream must have the same name as the branch: one
+// created with `git checkout -b foo origin/bar` tracks bar without ever having
+// been pushed, so bar disappearing says nothing about foo.
+func (b branch) stale() bool {
+	return b.gone && b.upstream == "refs/remotes/origin/"+b.name
 }
 
-// currentBranch returns the name of the currently checked-out branch.
-func currentBranch(repo *git.Repository) (string, error) {
-	head, err := repo.Head()
-	if err != nil {
-		return "", err
-	}
-	return head.Name().Short(), nil
-}
-
-// localBranches returns all local branch names.
-func localBranches(repo *git.Repository) ([]string, error) {
-	iter, err := repo.Branches()
-	if err != nil {
-		return nil, err
-	}
-	var branches []string
-	err = iter.ForEach(func(ref *plumbing.Reference) error {
-		branches = append(branches, ref.Name().Short())
-		return nil
-	})
-	return branches, err
-}
-
-// remoteBranches returns the set of branch names present on origin.
-func remoteBranches(repo *git.Repository) (map[string]bool, error) {
-	refs, err := repo.References()
-	if err != nil {
-		return nil, err
-	}
-	set := make(map[string]bool)
-	err = refs.ForEach(func(ref *plumbing.Reference) error {
-		if branch, ok := strings.CutPrefix(ref.Name().String(), "refs/remotes/origin/"); ok && branch != "HEAD" {
-			set[branch] = true
-		}
-		return nil
-	})
-	return set, err
-}
-
-// isMerged reports whether branchName's tip commit is reachable from mainlineName.
-func isMerged(repo *git.Repository, branchName, mainlineName string) (bool, error) {
-	branchRef, err := repo.Reference(plumbing.NewBranchReferenceName(branchName), true)
-	if err != nil {
-		return false, err
-	}
-	mainlineRef, err := repo.Reference(plumbing.NewBranchReferenceName(mainlineName), true)
-	if err != nil {
-		return false, err
-	}
-	if branchRef.Hash() == mainlineRef.Hash() {
-		return true, nil
-	}
-
-	// Walk mainline history to see if the branch tip appears.
-	logIter, err := repo.Log(&git.LogOptions{From: mainlineRef.Hash()})
-	if err != nil {
-		return false, err
-	}
-	target := branchRef.Hash()
-	found := false
-	err = logIter.ForEach(func(c *object.Commit) error {
-		if c.Hash == target {
-			found = true
-			return storer.ErrStop
-		}
-		return nil
-	})
-	return found, err
-}
-
-// deleteBranch removes a local branch. When force is false it first verifies
-// the branch is fully merged into mainline (mirroring `git branch -d`).
-func deleteBranch(repo *git.Repository, name, mainline string, force bool) error {
-	if !force {
-		merged, err := isMerged(repo, name, mainline)
-		if err != nil {
-			return fmt.Errorf("merge check: %w", err)
-		}
-		if !merged {
-			return fmt.Errorf("not fully merged")
-		}
-	}
-	if err := repo.Storer.RemoveReference(plumbing.NewBranchReferenceName(name)); err != nil {
-		return err
-	}
-	_ = repo.DeleteBranch(name) // remove tracking config; ignore error if absent
-	return nil
-}
-
-// gitRun shells out to git for operations go-git doesn't support (fetch, rebase).
+// gitRun runs git with its output passed through to the terminal.
 func gitRun(args ...string) error {
 	cmd := exec.Command("git", args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	return cmd.Run()
+}
+
+// gitOutput runs git and returns its stdout without the trailing newline.
+// Errors include stderr.
+func gitOutput(args ...string) (string, error) {
+	cmd := exec.Command("git", args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C") // "[gone]" is localized
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			err = errors.New(strings.TrimSpace(string(exitErr.Stderr)))
+		}
+		return "", err
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+func refExists(ref string) bool {
+	_, err := gitOutput("show-ref", "--verify", "--quiet", ref)
+	return err == nil
+}
+
+// mainlineBranch detects the mainline branch.
+func mainlineBranch() (string, error) {
+	// Try origin/HEAD first (symbolic ref → refs/remotes/origin/<branch>)
+	if target, err := gitOutput("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
+		if name, ok := strings.CutPrefix(target, "refs/remotes/origin/"); ok {
+			return name, nil
+		}
+	}
+
+	// Fall back to checking whether common branch names exist as refs.
+	for _, candidate := range []string{"main", "master", "develop", "trunk"} {
+		if refExists("refs/heads/" + candidate) {
+			return candidate, nil
+		}
+	}
+
+	return "", errors.New("could not detect mainline branch")
+}
+
+// currentBranch returns the checked-out branch, or "" if HEAD is detached.
+func currentBranch() string {
+	ref, err := gitOutput("symbolic-ref", "--quiet", "HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(ref, "refs/heads/")
+}
+
+// localBranches returns all local branches.
+func localBranches() ([]branch, error) {
+	out, err := gitOutput("for-each-ref",
+		"--format=%(refname:lstrip=2)%09%(objectname:short)%09%(upstream)%09%(upstream:track)",
+		"refs/heads")
+	if err != nil {
+		return nil, err
+	}
+	var branches []branch
+	for line := range strings.Lines(out) {
+		f := strings.Split(strings.TrimSuffix(line, "\n"), "\t")
+		if len(f) != 4 {
+			return nil, fmt.Errorf("unexpected for-each-ref output: %q", line)
+		}
+		branches = append(branches, branch{name: f[0], sha: f[1], upstream: f[2], gone: f[3] == "[gone]"})
+	}
+	return branches, nil
+}
+
+// isMerged reports whether the branch tip is reachable from mainline.
+func isMerged(name, mainline string) bool {
+	_, err := gitOutput("merge-base", "--is-ancestor", "refs/heads/"+name, "refs/heads/"+mainline)
+	return err == nil
+}
+
+// deleteBranch force-deletes a local branch and reports the outcome, including
+// the old tip so the branch can be restored with `git branch <name> <sha>`.
+// Git refuses if the branch is checked out in another worktree.
+func deleteBranch(b branch, note string) bool {
+	if _, err := gitOutput("branch", "-D", "--", b.name); err != nil {
+		fmt.Printf("  %s could not delete %s: %v\n", red("✗"), b.name, err)
+		return false
+	}
+	fmt.Printf("  %s deleted %s (was %s)%s\n", green("-"), b.name, b.sha, note)
+	return true
 }
 
 func main() {
@@ -178,12 +156,11 @@ func main() {
 		fatal("-R/--remote requires -D/--delete")
 	}
 
-	repo, err := openRepo()
-	if err != nil {
-		fatal("not a git repository")
+	if _, err := gitOutput("rev-parse", "--git-dir"); err != nil {
+		fatal("%v", err)
 	}
 
-	mainline, err := mainlineBranch(repo)
+	mainline, err := mainlineBranch()
 	if err != nil {
 		fatal("%v", err)
 	}
@@ -191,11 +168,7 @@ func main() {
 	fmt.Printf("\n%s  %s\n\n", colorBold+"🧹 git-clean"+colorReset, cyan("mainline: "+mainline))
 
 	// ── 1. Switch to mainline ──────────────────────────────────────────────────
-	cur, err := currentBranch(repo)
-	if err != nil {
-		fatal("could not determine current branch: %v", err)
-	}
-	if cur != mainline {
+	if currentBranch() != mainline {
 		step("→", fmt.Sprintf("Switching to %s…", mainline))
 		if err := gitRun("checkout", mainline); err != nil {
 			fatal("checkout %s failed: %v", mainline, err)
@@ -205,7 +178,7 @@ func main() {
 		ok(fmt.Sprintf("Already on %s.", mainline))
 	}
 
-	// ── 2. Fetch + rebase (subprocess — go-git lacks auth helpers and rebase) ──
+	// ── 2. Fetch + rebase ─────────────────────────────────────────────────────
 	step("→", "Fetching latest changes from origin…")
 	if err := gitRun("fetch", "--prune", "origin"); err != nil {
 		fatal("fetch failed: %v", err)
@@ -218,14 +191,8 @@ func main() {
 	}
 	ok("Up to date with origin.")
 
-	// Re-open so go-git sees the updated refs written by the git subprocess.
-	repo, err = openRepo()
-	if err != nil {
-		fatal("could not re-open repo: %v", err)
-	}
-
 	// ── 3. Delete local branches ──────────────────────────────────────────────
-	locals, err := localBranches(repo)
+	locals, err := localBranches()
 	if err != nil {
 		fatal("could not list local branches: %v", err)
 	}
@@ -239,57 +206,36 @@ func main() {
 		}
 		step("→", fmt.Sprintf("Removing all local non-mainline branches (%s)…", label))
 
-		var remoteSet map[string]bool
-		if deleteRemote {
-			remoteSet, err = remoteBranches(repo)
-			if err != nil {
-				fatal("could not list remote branches: %v", err)
-			}
-		}
-
-		for _, branch := range locals {
-			if branch == mainline {
+		for _, b := range locals {
+			if b.name == mainline {
 				continue
 			}
-			if deleteRemote && remoteSet[branch] {
-				if err := gitRun("push", "origin", "--delete", branch); err != nil {
-					fmt.Printf("  %s could not delete remote %s: %v\n", red("✗"), branch, err)
+			if deleteRemote && refExists("refs/remotes/origin/"+b.name) {
+				if err := gitRun("push", "origin", "--delete", b.name); err != nil {
+					fmt.Printf("  %s could not delete remote %s: %v\n", red("✗"), b.name, err)
 				}
 			}
-			if err := deleteBranch(repo, branch, mainline, true); err != nil {
-				fmt.Printf("  %s could not delete %s: %v\n", red("✗"), branch, err)
+			if deleteBranch(b, "") {
+				deleted++
+			} else {
 				skipped++
-				continue
 			}
-			deleted++
 		}
 	} else {
 		step("→", "Removing local branches that no longer exist on origin…")
-		remotes, err := remoteBranches(repo)
-		if err != nil {
-			fatal("could not list remote branches: %v", err)
-		}
-		for _, branch := range locals {
-			if branch == mainline || remotes[branch] {
+		for _, b := range locals {
+			if b.name == mainline || !b.stale() {
 				continue
 			}
-			// Never pushed to a remote — leave it alone.
-			if b, err := repo.Branch(branch); err != nil || b.Remote == "" {
-				continue
+			note := ""
+			if !isMerged(b.name, mainline) {
+				note = " " + red("[unmerged]")
 			}
-			err := deleteBranch(repo, branch, mainline, false)
-			if err != nil {
-				if strings.Contains(err.Error(), "not fully merged") {
-					fmt.Printf("  %s %s (unmerged, force-deleting)\n", red("!"), branch)
-					err = deleteBranch(repo, branch, mainline, true)
-				}
-				if err != nil {
-					fmt.Printf("  %s could not delete %s: %v\n", red("✗"), branch, err)
-					skipped++
-					continue
-				}
+			if deleteBranch(b, note) {
+				deleted++
+			} else {
+				skipped++
 			}
-			deleted++
 		}
 	}
 
@@ -303,17 +249,17 @@ func main() {
 	}
 
 	// ── 4. List remaining feature branches ────────────────────────────────────
-	remaining, err := localBranches(repo)
+	remaining, err := localBranches()
 	if err != nil {
 		fatal("could not list local branches: %v", err)
 	}
 	step("→", "Local feature branches:")
 	any := false
-	for _, branch := range remaining {
-		if branch == mainline {
+	for _, b := range remaining {
+		if b.name == mainline {
 			continue
 		}
-		fmt.Printf("  %s\n", white(branch))
+		fmt.Printf("  %s\n", white(b.name))
 		any = true
 	}
 	if !any {
